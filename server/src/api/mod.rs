@@ -53,6 +53,14 @@ pub const VERSION: &str = match option_env!("RS_MATTER_SERVER_VERSION") {
     _ => env!("CARGO_PKG_VERSION"),
 };
 
+/// The rs-matter release this server is built on, as `sdk_version` reports it.
+///
+/// Spelled out because nothing at compile time names a dependency's version.
+/// `the_reported_rs_matter_version_is_the_locked_one` holds it to Cargo.lock,
+/// so an upgrade that forgets it fails the tests instead of reporting the old
+/// release for months, as `0.3.0` did after the move to 0.4.1.
+pub const RS_MATTER_VERSION: &str = "0.4.1";
+
 /// Server capabilities and identity that do not change at runtime.
 #[derive(Clone, Debug)]
 pub struct RuntimeInfo {
@@ -78,7 +86,7 @@ pub struct RuntimeInfo {
 impl Default for RuntimeInfo {
     fn default() -> Self {
         Self {
-            sdk_version: format!("rs-matter-server/{VERSION} (rs-matter/0.3.0)"),
+            sdk_version: format!("rs-matter-server/{VERSION} (rs-matter/{RS_MATTER_VERSION})"),
             bluetooth_enabled: false,
             ble_proxy_enabled: false,
             ota_enabled: true,
@@ -502,6 +510,22 @@ pub fn now_iso() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_reported_rs_matter_version_is_the_locked_one() {
+        let lock = include_str!("../../Cargo.lock");
+        let locked = lock
+            .split("[[package]]")
+            .find(|entry| entry.contains("\nname = \"rs-matter\"\n"))
+            .and_then(|entry| {
+                entry
+                    .lines()
+                    .find_map(|line| line.strip_prefix("version = \""))
+                    .and_then(|version| version.strip_suffix('"'))
+            })
+            .expect("rs-matter is in Cargo.lock");
+        assert_eq!(super::RS_MATTER_VERSION, locked);
+    }
+
     use super::*;
 
     #[test]

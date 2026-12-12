@@ -303,9 +303,13 @@ pub fn command_payload_from_json(
     Ok(TlvNode::Struct(resolved))
 }
 
-/// Encode an attribute value for a write. Attribute payloads are tag based, so
-/// no schema is consulted beyond the epoch types: a client sends Unix time for
-/// those, and the device expects Matter epoch.
+/// Encode an attribute value for a write.
+///
+/// A struct value is addressed by numeric TLV tag, so it needs no schema. A
+/// scalar does: a writable attribute's declared type decides between the
+/// signed and unsigned integer element, and between text and base64 octets.
+/// An epoch-typed attribute is sent by the client as Unix time and expected
+/// by the device in Matter epoch.
 ///
 /// A Unix time before 2000-01-01 has no Matter representation and encodes as
 /// the epoch itself, which is the closest instant the device can hold.
@@ -317,7 +321,13 @@ pub fn attribute_value_from_json(
     if let (Some(unit), Some(unix)) = (attribute_epoch(cluster_id, attribute_id), value.as_u64()) {
         return Ok(TlvNode::U64(unix.saturating_sub(unit.unix_offset())));
     }
-    from_json(value, &FieldKind::Other)
+    // The attribute's declared type decides what JSON cannot: whether `2100`
+    // is the unsigned or the signed element, and whether a string is text or
+    // base64 octets.
+    let kind = clusters::cluster(cluster_id)
+        .map(|cluster| cluster.attribute_kind(attribute_id))
+        .unwrap_or(&FieldKind::Other);
+    from_json(value, kind)
 }
 
 /// Map a TLV write failure onto the protocol's SDK error.
@@ -592,6 +602,73 @@ mod tests {
         );
         let error = attribute_value_from_json(40, 5, &json!({ "label": 5 })).unwrap_err();
         assert!(error.details.contains("numeric TLV tag"));
+    }
+
+    /// Issue #4: a Tado X thermostat answered `write_attribute 1/513/18 2100`
+    /// with status 1. `OccupiedHeatingSetpoint` is an `int16`, and the
+    /// unsigned element the value used to be sent as is refused.
+    #[test]
+    fn a_signed_attribute_is_written_signed() {
+        assert_eq!(
+            attribute_value_from_json(513, 18, &json!(2100)).unwrap(),
+            TlvNode::I64(2100)
+        );
+        assert_eq!(
+            attribute_value_from_json(513, 18, &json!(-500)).unwrap(),
+            TlvNode::I64(-500)
+        );
+        // `LocalTemperatureCalibration`, an `int8`, nullable writes included.
+        assert_eq!(
+            attribute_value_from_json(513, 16, &json!(0)).unwrap(),
+            TlvNode::I64(0)
+        );
+        assert_eq!(
+            attribute_value_from_json(513, 18, &Value::Null).unwrap(),
+            TlvNode::Null
+        );
+    }
+
+    #[test]
+    fn an_unsigned_attribute_stays_unsigned() {
+        // On/Off's `OnTime`, a `uint16`.
+        assert_eq!(
+            attribute_value_from_json(6, 16385, &json!(10)).unwrap(),
+            TlvNode::U64(10)
+        );
+        // A cluster this build has no metadata for still encodes from shape.
+        assert_eq!(
+            attribute_value_from_json(0xFFF1_FC00, 0, &json!(10)).unwrap(),
+            TlvNode::U64(10)
+        );
+    }
+
+    /// Octet strings are base64 on the wire, as they are when read, so a
+    /// writable one is decoded rather than sent as the text of the base64.
+    #[test]
+    fn an_octet_string_attribute_is_written_from_base64() {
+        // Thread Network Directory's `PreferredExtendedPanID`.
+        assert_eq!(
+            attribute_value_from_json(1107, 0, &json!("3q2+7w==")).unwrap(),
+            TlvNode::Bytes(vec![0xde, 0xad, 0xbe, 0xef])
+        );
+        assert!(attribute_value_from_json(1107, 0, &json!("not base64!")).is_err());
+        // Text attributes stay text.
+        assert_eq!(
+            attribute_value_from_json(40, 5, &json!("Kitchen")).unwrap(),
+            TlvNode::Utf8("Kitchen".into())
+        );
+    }
+
+    /// Issue #4's second symptom: `SetpointRaiseLower.Amount` is an `int8`.
+    #[test]
+    fn setpoint_raise_lower_sends_a_signed_amount() {
+        let thermostat = crate::matter::clusters::cluster(513).unwrap();
+        let command = thermostat.command("setpointRaiseLower").unwrap();
+        let payload = json!({ "mode": 0, "amount": 10 });
+        assert_eq!(
+            command_payload_from_json(command, &payload).unwrap(),
+            TlvNode::Struct(vec![(0, TlvNode::U64(0)), (1, TlvNode::I64(10))])
+        );
     }
 
     /// 2001-09-09T01:46:40Z, which is 1_000_000_000 in Unix seconds and

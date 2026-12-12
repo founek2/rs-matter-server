@@ -35,6 +35,10 @@ struct RawCluster {
     /// Matter IDL types as an epoch.
     #[serde(default)]
     epoch: BTreeMap<String, String>,
+    /// Attribute id (as a string key) -> kind, for writable scalar
+    /// attributes. Only writes encode an attribute, so only those are typed.
+    #[serde(default)]
+    attribute_types: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -65,6 +69,7 @@ pub struct ClusterMeta {
     attributes: Vec<(String, u32)>,
     events: Vec<(String, u32)>,
     epoch: BTreeMap<u32, EpochUnit>,
+    attribute_kinds: BTreeMap<u32, FieldKind>,
 }
 
 /// How an epoch-typed attribute counts.
@@ -276,6 +281,12 @@ impl ClusterMeta {
         self.epoch.get(&id).copied()
     }
 
+    /// What a write to an attribute must encode. `Other` for one this build
+    /// has no type for, which encodes from the JSON shape alone.
+    pub fn attribute_kind(&self, id: u32) -> &FieldKind {
+        self.attribute_kinds.get(&id).unwrap_or(&FieldKind::Other)
+    }
+
     pub fn event_name(&self, id: u32) -> Option<&str> {
         self.events
             .iter()
@@ -352,6 +363,16 @@ fn registry() -> &'static BTreeMap<u32, ClusterMeta> {
                             .collect(),
                     })
                     .collect();
+                let attribute_kinds = cluster
+                    .attribute_types
+                    .iter()
+                    .filter_map(|(id, kind)| {
+                        Some((
+                            id.parse().ok()?,
+                            FieldKind::parse(kind, &definitions, &mut resolver),
+                        ))
+                    })
+                    .collect();
                 Some((
                     cluster_id,
                     ClusterMeta {
@@ -372,6 +393,7 @@ fn registry() -> &'static BTreeMap<u32, ClusterMeta> {
                                 Some((id.parse().ok()?, unit))
                             })
                             .collect(),
+                        attribute_kinds,
                     },
                 ))
             })
@@ -435,6 +457,18 @@ mod tests {
         assert_eq!(*command.request_kind(dataset_tag), FieldKind::Bytes);
         let breadcrumb_tag = command.request_tag("breadcrumb").unwrap();
         assert_eq!(*command.request_kind(breadcrumb_tag), FieldKind::Int);
+    }
+
+    #[test]
+    fn writable_attributes_carry_their_type() {
+        let thermostat = cluster(513).unwrap();
+        let heating = thermostat.attribute_id("occupiedHeatingSetpoint").unwrap();
+        assert_eq!(*thermostat.attribute_kind(heating), FieldKind::SignedInt);
+        // Read-only (`LocalTemperature`) and unknown attributes are untyped.
+        assert_eq!(*thermostat.attribute_kind(0), FieldKind::Other);
+        assert_eq!(*thermostat.attribute_kind(0xFFFF), FieldKind::Other);
+        assert_eq!(*cluster(6).unwrap().attribute_kind(16385), FieldKind::Int);
+        assert_eq!(*cluster(40).unwrap().attribute_kind(5), FieldKind::String);
     }
 
     #[test]

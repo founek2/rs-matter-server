@@ -74,6 +74,20 @@ ACCESSOR_RE = re.compile(
     re.S,
 )
 
+# The server-side write hook codegen emits for every writable attribute, with
+# the value's exact Rust type: `fn set_occupied_heating_setpoint(&self, ctx:
+# impl crate::dm::WriteContext, value: i16) -> Result<(), Error>`. The trait
+# declares it and a forwarding impl repeats it, with the same type both times.
+WRITE_ACCESSOR_RE = re.compile(
+    r"fn set_(\w+)\(\s*&self,\s*ctx:\s*impl\s+crate::dm::WriteContext,\s*"
+    r"value:\s*(.+?),?\s*\)\s*->",
+    re.S,
+)
+
+# The kinds an attribute write is encoded by. Lists and structs are written
+# with their elements addressed by TLV tag, which needs no schema.
+SCALAR_KINDS = {"int", "sint", "float", "bool", "string", "bytes"}
+
 ARRAY_RE = re.compile(r"(?:TLVArray|ArrayIter)<\s*'\w+\s*,\s*(.+)>$")
 
 # Which IDL revision the compiled crate generated from: codegen includes one
@@ -192,6 +206,32 @@ def classify_type(rust_type: str, structs: set[str]) -> str:
     if bare in structs:
         return "struct:" + bare
     return "other"
+
+
+def parse_attribute_types(
+    cluster_id: int, source: str, attributes: dict[str, int], structs: set[str]
+) -> dict[str, str]:
+    """Attribute id -> kind, for every writable scalar attribute.
+
+    `write_attribute` needs this for the same reason a command payload does:
+    JSON says `2100`, and only the schema says whether that is the unsigned
+    or the signed element (`OccupiedHeatingSetpoint` is an `int16`, and a
+    Tado X thermostat refuses the unsigned one). Read-only attributes are
+    never encoded, so they are left out.
+    """
+    by_name = {name.lower(): id for name, id in attributes.items()}
+    out: dict[str, str] = {}
+    for snake, rust_type in WRITE_ACCESSOR_RE.findall(source):
+        attribute_id = by_name.get(snake.replace("_", ""))
+        if attribute_id is None:
+            raise SystemExit(
+                f"cluster {cluster_id}: write accessor set_{snake} names no attribute "
+                f"in the generated AttributeId"
+            )
+        kind = classify_type(rust_type, structs)
+        if kind in SCALAR_KINDS:
+            out[str(attribute_id)] = kind
+    return out
 
 
 COMMAND_RESPONSE_RE = re.compile(
@@ -362,6 +402,11 @@ def main(generated_dir: str, out_path: str, codegen_dir: str) -> None:
         )
         if epochs:
             cluster["epoch"] = epochs
+        attribute_types = parse_attribute_types(
+            cluster_id, source, cluster["attributes"], structs
+        )
+        if attribute_types:
+            cluster["attribute_types"] = attribute_types
         registry[str(cluster_id)] = cluster
 
     Path(out_path).write_text(json.dumps(registry, separators=(",", ":"), sort_keys=True))
@@ -370,9 +415,10 @@ def main(generated_dir: str, out_path: str, codegen_dir: str) -> None:
     attributes = sum(len(c["attributes"]) for c in registry.values())
     structs = sum(len(c.get("structs", {})) for c in registry.values())
     epochs = sum(len(c.get("epoch", {})) for c in registry.values())
+    typed = sum(len(c.get("attribute_types", {})) for c in registry.values())
     print(
         f"{clusters} clusters, {commands} commands, {attributes} attributes, "
-        f"{structs} structs, {epochs} epoch attributes"
+        f"{structs} structs, {epochs} epoch attributes, {typed} typed writable attributes"
     )
 
 
